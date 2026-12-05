@@ -1,0 +1,484 @@
+-- JUSTHUB • ออโต้จับแมลง (เกมเมืองท่องเที่ยว PlaceId 123776201731718)
+-- ทำงาน: เดินไปหาแมลงที่ใกล้สุด -> กดพร็อมต์ "จับ" -> มินิเกมตวัดตาข่าย กด Space ตอนวงแหวนหดทับวงกลม
+-- โครง UI ที่ใช้อ้างอิงจากดัมพ์: PlayerGui.BugHUD.Card.Stage.{Circle, Ring}  (กด Space หรือปุ่ม Swing)
+-- รันฝั่ง client (LocalScript/executor)
+
+local Players = game:GetService("Players")
+local RS = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
+local env = (getgenv and getgenv()) or _G
+
+if env.BugFarmOff then pcall(env.BugFarmOff) end
+
+-- ---------- ตั้งค่า ----------
+local SPEED = 60            -- ความเร็ววิ่ง
+local SLOW_RANGE = 24      -- เข้าใกล้แมลงเกินกี่ studs ให้เดินช้า (ระยะตื่นตัวสูงสุดของแมลงคือ 22)
+local SLOW_SPEED = 8       -- ความเร็วเดินตอนค่อยๆ เข้าใกล้ (ยิ่งต่ำยิ่งแอบเนียน แต่ช้า)
+local PROMPT_DIST = 9       -- ระยะพร็อมต์จับ (ตาม BugConfig.PromptDistance)
+local LEAD = 0.03           -- กดก่อนวงแหวนทับกี่วินาที ชดเชยดีเลย์ปุ่ม (ถ้ากดช้าไป เพิ่ม ถ้ากดเร็วไป ลด)
+local EXTRA = 1.02          -- ยอมให้วงแหวนใหญ่กว่าวงกลมได้กี่เท่าตอนกด (1.02 = เกินได้ 2%)
+local AUTO_NET = true        -- ซื้อตาข่ายอัตโนมัติถ้าไม่มี + ถือเองอัตโนมัติ
+local SHOP_POS = Vector3.new(143, 18, 273)   -- ร้านขายของทั่วไป
+local RARE_ONLY = false     -- true = เลือกจับเฉพาะชื่อในรายการ WANT (ว่าง = จับทุกชนิด)
+local WANT = {}             -- เช่น { ["จักจั่นทองคำ"] = true }
+
+-- ---------- สถานะ ----------
+local alive = true
+local on = false
+local conns = {}
+local presses, caught, tried = 0, 0, 0
+local stateText = "พร้อมใช้งาน"
+
+-- ---------- Anti-AFK ----------
+local VU = nil
+pcall(function() VU = game:GetService("VirtualUser") end)
+local function antiAfk() if VU then pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new(0, 0)) end) end end
+conns[#conns + 1] = LP.Idled:Connect(antiAfk)
+task.spawn(function() while alive do task.wait(55); antiAfk() end end)
+
+-- ---------- ตัวช่วย ----------
+local VIM = nil
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+local function pressSpace()
+    if not VIM then return false end
+    pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
+    task.delay(0.015, function() pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end) end)
+    return true
+end
+
+local function myRoot()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart"), c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function promptPos(pp)
+    local p = pp.Parent
+    if p and p:IsA("BasePart") then return p.Position end
+    if p and p:IsA("Attachment") then return p.WorldPosition end
+    local m = p and p:FindFirstAncestorWhichIsA("BasePart")
+    return m and m.Position
+end
+
+local function bugHud()
+    local g = PG:FindFirstChild("BugHUD")
+    if not (g and g.Enabled) then return nil end
+    local card = g:FindFirstChild("Card")
+    local stage = card and card:FindFirstChild("Stage")
+    local ring = stage and stage:FindFirstChild("Ring")
+    local circle = stage and stage:FindFirstChild("Circle")
+    if ring and circle then return ring, circle end
+    return nil
+end
+
+local function minigameOpen() return bugHud() ~= nil end
+
+-- ---------- มินิเกม: กด Space ตอนวงแหวนทับวงกลม ----------
+local pressedRound = false
+local prevSize, prevT = nil, nil
+local lastLog = 0
+conns[#conns + 1] = RS.Heartbeat:Connect(function()
+    local ring, circle = bugHud()
+    if not ring then
+        pressedRound, prevSize, prevT = false, nil, nil
+        return
+    end
+    if not on then return end
+    local now = os.clock()
+    local rs, cs = ring.AbsoluteSize.X, circle.AbsoluteSize.X
+    if prevSize and rs > prevSize + 2 then pressedRound = false end         -- วงแหวนเริ่มรอบใหม่ (ใหญ่ขึ้นอีกครั้ง)
+    local vel = 0
+    if prevSize and prevT and now > prevT then vel = (prevSize - rs) / (now - prevT) end   -- px/วินาที ที่หดลง
+    prevSize, prevT = rs, now
+    if pressedRound then return end
+    local predicted = rs - math.max(vel, 0) * LEAD                          -- ขนาดที่จะเป็นตอนปุ่มถูกประมวลผล
+    if predicted <= cs * EXTRA then
+        pressedRound = true
+        if pressSpace() then
+            presses = presses + 1
+            print(string.format("[BUG] กด Space ring=%.1f circle=%.1f vel=%.1f px/s", rs, cs, vel))
+        end
+    elseif now - lastLog > 1 then
+        lastLog = now
+    end
+end)
+
+-- ---------- กันกระโดดตอนมินิเกม (Space = กระโดด) ----------
+local jumpSaved = nil
+conns[#conns + 1] = RS.Heartbeat:Connect(function()
+    local _, hum = myRoot()
+    if not hum then return end
+    if minigameOpen() then
+        jumpSaved = jumpSaved or { hum.JumpPower, hum.JumpHeight }
+        hum.JumpPower, hum.JumpHeight, hum.Jump = 0, 0, false
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false) end)
+    elseif jumpSaved then
+        hum.JumpPower, hum.JumpHeight = jumpSaved[1], jumpSaved[2]
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end)
+        jumpSaved = nil
+    end
+end)
+
+-- ---------- หาแมลงที่ใกล้ที่สุด (ทุกรอบ) ----------
+local function nearestBug(hrp)
+    local folder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Bugs")
+    if not folder then return nil end
+    local best, bestD = nil, math.huge
+    for _, m in ipairs(folder:GetChildren()) do
+        local body = m:FindFirstChild("Body")
+        local pp = body and body:FindFirstChild("Catch")
+        if pp and pp:IsA("ProximityPrompt") and pp.Enabled then
+            local ok = true
+            if RARE_ONLY and next(WANT) then ok = WANT[pp.ObjectText] == true end
+            local pos = promptPos(pp)
+            if ok and pos then
+                local d = (pos - hrp.Position).Magnitude
+                if d < bestD then best, bestD = { pp = pp, pos = pos, name = pp.ObjectText }, d end
+            end
+        end
+    end
+    return best, bestD
+end
+
+-- ---------- ตัวเช็คติดกำแพง: กระโดด -> หลบข้าง -> วาร์ป CFrame ออกนิดนึง ----------
+local stuckLevel, stuckSince, stuckPos, stuckT, sideSign = 0, 0, nil, 0, 1
+local escapeUntil, escapeDest = 0, nil     -- ช่วงหลบกำแพง: ลูปหลักต้องเดินไปจุดนี้แทนการเดินหาแมลง
+local function escapeWall(hrp, hum, target)
+    local flat = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z)
+    local dirT = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, 1)
+    local right = Vector3.new(-dirT.Z, 0, dirT.X)
+    if stuckLevel == 1 then                                            -- 1) กระโดด + เดินต่อ
+        hum.Jump = not minigameOpen()
+        escapeDest, escapeUntil = target, os.clock() + 0.6
+    elseif stuckLevel == 2 then                                        -- 2) หลบข้างสลับซ้ายขวา (ค้างทิศไว้ ~1 วิ)
+        sideSign = -sideSign
+        hum.Jump = not minigameOpen()
+        escapeDest = hrp.Position + right * sideSign * 12 + dirT * 4
+        escapeUntil = os.clock() + 1.0
+    else                                                               -- 3) วาร์ปไปข้างหน้า (ทิศแมลง) ข้ามสิ่งกีดขวาง
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = { LP.Character }
+        local up = Vector3.new(0, 3, 0)
+        local offs = {                                                 -- เรียงตามความตรงทิศแมลง: ตรงไปก่อน แล้วข้ามขึ้นนิด แล้วค่อยเฉียง
+            dirT * 6 + up,
+            dirT * 6 + Vector3.new(0, 9, 0),
+            (dirT + right).Unit * 6 + up,
+            (dirT - right).Unit * 6 + up,
+        }
+        local pick = nil
+        for _, o in ipairs(offs) do
+            -- ทางไปจุดหมายต้องไม่ชน และจุดที่ลงต้องว่าง
+            if not workspace:Raycast(hrp.Position, o, rp)
+                and not workspace:Raycast(hrp.Position + o, Vector3.new(0, 1.5, 0), rp) then pick = o break end
+        end
+        if not pick then pick = dirT * 6 + Vector3.new(0, 9, 0) end    -- ไม่มีทางว่างเลย ก็ข้ามขึ้นตรงๆ
+        hrp.CFrame = hrp.CFrame + pick
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        escapeDest, escapeUntil = target, os.clock() + 0.5
+        print("[BUG] ติดกำแพง วาร์ปออกนิดนึง (ไปทางแมลง)")
+    end
+end
+
+
+-- ---------- ตาข่าย: ซื้อ + ถือ อัตโนมัติ ----------
+local netHave, netEquipped, netKey, shopping = nil, false, nil, false
+local lastEquip, lastBuy = 0, 0
+do
+    task.spawn(function()
+        local Rep = game:GetService("ReplicatedStorage")
+        local br = Rep:WaitForChild("BagRemotes", 30)
+        local sy = br and br:WaitForChild("Sync", 30)
+        if not sy then return end
+        conns[#conns + 1] = sy.OnClientEvent:Connect(function(d)
+            if type(d) ~= "table" then return end
+            local has = d.equipped == "bug_net"
+            netEquipped = has
+            if type(d.slots) == "table" then
+                for _, sl in pairs(d.slots) do
+                    if type(sl) == "table" and sl.id == "bug_net" then has = true break end
+                end
+            end
+            netHave = has
+            if type(d.quick) == "table" then
+                for _, q in pairs(d.quick) do
+                    if type(q) == "table" and q.id == "bug_net" then netKey = q.k end
+                end
+            end
+        end)
+    end)
+end
+
+local function hasNetNow()
+    if netHave ~= nil then return netHave end
+    local ch, bp = LP.Character, LP:FindFirstChildOfClass("Backpack")
+    return (ch and ch:FindFirstChild("bug_net") ~= nil) or (bp and bp:FindFirstChild("bug_net") ~= nil) or false
+end
+
+local KEYS = { Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three, Enum.KeyCode.Four, Enum.KeyCode.Five }
+local function equipNet()
+    if os.clock() - lastEquip < 1.5 then return end
+    lastEquip = os.clock()
+    local ch = LP.Character
+    if ch and ch:FindFirstChild("bug_net") then return end
+    local _, hum = myRoot()
+    local bp = LP:FindFirstChildOfClass("Backpack")
+    local tool = bp and bp:FindFirstChild("bug_net")
+    if tool and hum then pcall(function() hum:EquipTool(tool) end) return end
+    -- ไม่กดเลข: เรียกปุ่มช่องด่วนใน BagHUD ตรงๆ
+    local k = netKey or 3
+    local bar = PG:FindFirstChild("BagHUD") and PG.BagHUD:FindFirstChild("QuickBar")
+    local btn = bar and bar:FindFirstChild("Quick" .. k)
+    if btn then
+        local fired = false
+        for _, sig in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+            if not fired and getconnections then
+                local okC, cs = pcall(getconnections, btn[sig])
+                if okC and type(cs) == "table" then
+                    for _, c in ipairs(cs) do
+                        local okF = pcall(function() c:Fire() end)
+                        if okF then fired = true end
+                    end
+                end
+            end
+        end
+        if not fired and firesignal then
+            pcall(firesignal, btn.Activated)
+            pcall(firesignal, btn.MouseButton1Click)
+        end
+    end
+end
+
+local function buyNet()
+    local Rep = game:GetService("ReplicatedStorage")
+    local sr = Rep:FindFirstChild("ShopRemotes")
+    local buy = sr and sr:FindFirstChild("Buy")
+    if not buy then stateText = "ไม่เจอ ShopRemotes.Buy"; return end
+    shopping = true
+    local hrp, hum = myRoot()
+    -- เดินไปร้าน
+    local t0 = os.clock()
+    while alive and on and hrp and hum and (hrp.Position - SHOP_POS).Magnitude > 10 and os.clock() - t0 < 25 do
+        stateText = "ไปซื้อตาข่ายที่ร้าน"
+        hum.WalkSpeed = SPEED
+        hum:MoveTo(SHOP_POS)
+        task.wait(0.2)
+        hrp, hum = myRoot()
+    end
+    -- กดพร็อมต์ร้าน (เผื่อเซิร์ฟเวอร์เช็คว่าเปิดร้านอยู่)
+    pcall(function()
+        for _, o in ipairs(workspace:GetDescendants()) do
+            if o:IsA("ProximityPrompt") and o.Parent and o.Parent:GetAttribute("ShopId") == "general"
+                and fireproximityprompt then fireproximityprompt(o) break end
+        end
+    end)
+    task.wait(0.6)
+    local guesses = {
+        function() return buy:InvokeServer("general", 11, 1) end,   -- รูปแบบจริงจาก spy: (ร้าน, ลำดับสินค้า, จำนวน)
+        function() return buy:InvokeServer("general", "bug_net", 1) end,
+        function() return buy:InvokeServer("general", "bug_net") end,
+        function() return buy:InvokeServer({ shopId = "general", id = "bug_net", n = 1 }) end,
+        function() return buy:InvokeServer({ shop = "general", id = "bug_net", qty = 1 }) end,
+        function() return buy:InvokeServer({ shop = "general", item = "bug_net", n = 1 }) end,
+        function() return buy:InvokeServer("bug_net", 1, "general") end,
+        function() return buy:InvokeServer("bug_net", 1) end,
+        function() return buy:InvokeServer("bug_net") end,
+    }
+    for i, g in ipairs(guesses) do
+        if not (alive and on) or hasNetNow() then break end
+        stateText = "ลองซื้อตาข่าย แบบที่ " .. i
+        local ok, res = pcall(g)
+        print("[BUG] ซื้อตาข่าย แบบที่ " .. i .. " ok=" .. tostring(ok) .. " res=" .. tostring(res))
+        task.wait(0.8)
+        if hasNetNow() then print("[BUG] ซื้อสำเร็จด้วยแบบที่ " .. i); break end
+    end
+    lastBuy = os.clock()
+    shopping = false
+end
+
+-- ---------- ลูปหลัก ----------
+local lastPrompt, walkSpeedOld = 0, nil
+task.spawn(function()
+    while alive do
+        task.wait(0.15)
+        if not on then
+            stateText = "พร้อมใช้งาน กดปุ่มเพื่อเริ่ม"
+            stuckLevel, stuckPos = 0, nil
+        else
+            local hrp, hum = myRoot()
+            if hrp and hum and hum.Health > 0 then
+                walkSpeedOld = walkSpeedOld or hum.WalkSpeed
+                local curSpeed = SPEED
+                if minigameOpen() then
+                    stateText = "กำลังตวัดตาข่าย"
+                    stuckLevel, stuckPos = 0, nil
+                elseif AUTO_NET and not hasNetNow() and os.clock() - lastBuy > 15 then
+                    buyNet()
+                else
+                    if AUTO_NET and hasNetNow() and not netEquipped and not (LP.Character and LP.Character:FindFirstChild("bug_net")) then
+                        equipNet()
+                    end
+                    local bug, d = nearestBug(hrp)
+                    if bug and d <= SLOW_RANGE then curSpeed = SLOW_SPEED end      -- เข้าเขตตื่นตัว: เดินช้าๆ แอบเข้าไป
+                    if hum.WalkSpeed ~= curSpeed then hum.WalkSpeed = curSpeed end
+                    if not bug then
+                        stateText = "ไม่เจอแมลง รอเกิด..."
+                        stuckLevel, stuckPos = 0, nil
+                    elseif d <= PROMPT_DIST - 1 then
+                        stateText = "จับ " .. bug.name
+                        stuckLevel, stuckPos = 0, nil
+                        if os.clock() - lastPrompt > 1.2 then
+                            lastPrompt = os.clock()
+                            tried = tried + 1
+                            if fireproximityprompt then pcall(fireproximityprompt, bug.pp) end
+                        end
+                    else
+                        stateText = string.format("%s %s (%d)", curSpeed == SLOW_SPEED and "แอบเข้าใกล้" or "เดินไปหา", bug.name, d)
+                        local inEscape = escapeDest and os.clock() < escapeUntil
+                        hum:MoveTo(inEscape and escapeDest or bug.pos)
+                        -- ตรวจติด: ทุก ~0.6 วิ ดูว่าขยับในแนวราบจริงไหม (วิ่ง 60 ควรขยับ >30 studs ต่อวิ)
+                        local now = os.clock()
+                        if not stuckPos then
+                            stuckPos, stuckT = hrp.Position, now
+                        elseif inEscape then
+                            stuckPos, stuckT = hrp.Position, now           -- กำลังหลบ ยังไม่ตัดสินว่าติด
+                        elseif now - stuckT >= 0.45 then
+                            local moved = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(stuckPos.X, 0, stuckPos.Z)).Magnitude
+                            if moved < math.max(curSpeed * 0.6 * 0.25, 1.2) then
+                                stuckLevel = math.min(stuckLevel + 1, 3)       -- ติดอีก ขึ้นขั้นถัดไป
+                                escapeWall(hrp, hum, bug.pos)
+                                if stuckLevel >= 3 then stuckLevel = 0 end     -- วาร์ปแล้ววนกลับขั้น 1
+                            else
+                                stuckLevel = 0                                  -- ขยับได้ปกติ รีเซ็ต
+                            end
+                            stuckPos, stuckT = hrp.Position, now
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- นับจำนวนที่จับสำเร็จจากเหตุการณ์เซิร์ฟเวอร์ (ปรับทีหลังถ้ารู้รูปแบบ result)
+task.spawn(function()
+    local Rep = game:GetService("ReplicatedStorage")
+    local br = Rep:WaitForChild("BugRemotes", 30)
+    local ev = br and br:WaitForChild("Event", 30)
+    if not ev then return end
+    conns[#conns + 1] = ev.OnClientEvent:Connect(function(kind, data)
+        if kind == "result" then
+            caught = caught + 1
+            if type(data) == "table" then
+                local parts = {}
+                for k, v in pairs(data) do parts[#parts + 1] = tostring(k) .. "=" .. tostring(v) end
+                print("[BUG] result: " .. table.concat(parts, ", "))
+            end
+        end
+    end)
+end)
+
+-- ---------- UI ----------
+local parent = (gethui and gethui())
+    or (pcall(function() return game:GetService("CoreGui").Name end) and game:GetService("CoreGui")) or PG
+local gui = Instance.new("ScreenGui")
+gui.Name = "JusthubBugFarm"; gui.ResetOnSpawn = false; gui.DisplayOrder = 999
+pcall(function() gui.Parent = parent end)
+if not gui.Parent then gui.Parent = PG end
+
+local C_BG, C_CARD, C_TXT, C_SUB = Color3.fromRGB(13, 13, 19), Color3.fromRGB(24, 24, 34), Color3.fromRGB(240, 240, 250), Color3.fromRGB(150, 150, 175)
+local C_A, C_B = Color3.fromRGB(168, 85, 247), Color3.fromRGB(34, 211, 238)
+local W = 230
+local function round(o, r) local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r); c.Parent = o end
+local function grad(o, a, b, rot) local g = Instance.new("UIGradient"); g.Color = ColorSequence.new(a, b); g.Rotation = rot or 0; g.Parent = o; return g end
+local function label(p, txt, size, col, font, pos, sz, al)
+    local l = Instance.new("TextLabel"); l.BackgroundTransparency = 1; l.Text = txt; l.TextSize = size
+    l.TextColor3 = col; l.Font = font; l.Position = pos; l.Size = sz
+    l.TextXAlignment = al or Enum.TextXAlignment.Left; l.Parent = p; return l
+end
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(W, 176); main.Position = UDim2.new(0, 12, 0.3, 0)
+main.BackgroundColor3 = C_BG; main.BorderSizePixel = 0; main.ClipsDescendants = true; main.Parent = gui
+round(main, 14)
+local stroke = Instance.new("UIStroke", main); stroke.Color = Color3.new(1, 1, 1); stroke.Thickness = 1.5; grad(stroke, C_A, C_B, 45)
+
+local title = Instance.new("Frame"); title.Size = UDim2.new(1, 0, 0, 42); title.BackgroundTransparency = 1; title.Parent = main
+local logo = Instance.new("TextLabel")
+logo.Size = UDim2.fromOffset(26, 26); logo.Position = UDim2.fromOffset(10, 8); logo.BackgroundColor3 = Color3.new(1, 1, 1)
+logo.Text = "J"; logo.TextColor3 = Color3.new(1, 1, 1); logo.Font = Enum.Font.GothamBlack; logo.TextSize = 16; logo.Parent = title
+round(logo, 8); grad(logo, C_A, C_B, 45)
+local nameL = label(title, "JUSTHUB", 15, Color3.new(1, 1, 1), Enum.Font.GothamBlack, UDim2.fromOffset(42, 4), UDim2.fromOffset(110, 18))
+grad(nameL, C_A, C_B, 0)
+label(title, "ออโต้จับแมลง", 10, C_SUB, Enum.Font.GothamMedium, UDim2.fromOffset(42, 21), UDim2.fromOffset(120, 14))
+local closeB = Instance.new("TextButton")
+closeB.Size = UDim2.fromOffset(26, 26); closeB.Position = UDim2.fromOffset(W - 34, 8)
+closeB.BackgroundColor3 = Color3.fromRGB(150, 50, 65); closeB.TextColor3 = Color3.new(1, 1, 1); closeB.Text = "✕"
+closeB.Font = Enum.Font.GothamBold; closeB.TextSize = 14; closeB.BorderSizePixel = 0; closeB.Parent = title
+round(closeB, 8)
+
+local toggle = Instance.new("TextButton")
+toggle.Size = UDim2.fromOffset(W - 20, 46); toggle.Position = UDim2.fromOffset(10, 48)
+toggle.BorderSizePixel = 0; toggle.Font = Enum.Font.GothamBlack; toggle.TextSize = 17; toggle.TextColor3 = Color3.new(1, 1, 1)
+toggle.Parent = main; round(toggle, 12)
+local toggleGrad = grad(toggle, Color3.fromRGB(190, 60, 80), Color3.fromRGB(130, 40, 70), 0)
+
+local stat = Instance.new("Frame")
+stat.Size = UDim2.fromOffset(W - 20, 30); stat.Position = UDim2.fromOffset(10, 102)
+stat.BackgroundColor3 = C_CARD; stat.BorderSizePixel = 0; stat.Parent = main; round(stat, 10)
+local dot = Instance.new("Frame"); dot.Size = UDim2.fromOffset(8, 8); dot.Position = UDim2.fromOffset(10, 11)
+dot.BorderSizePixel = 0; dot.Parent = stat; round(dot, 4)
+local status = label(stat, "", 11, C_TXT, Enum.Font.GothamMedium, UDim2.fromOffset(26, 0), UDim2.new(1, -32, 1, 0))
+status.TextTruncate = Enum.TextTruncate.AtEnd
+local counts = label(main, "", 11, C_SUB, Enum.Font.GothamMedium, UDim2.fromOffset(12, 140), UDim2.fromOffset(W - 24, 26))
+
+local function release()
+    local _, hum = myRoot()
+    if hum and walkSpeedOld then pcall(function() hum.WalkSpeed = walkSpeedOld end) end
+    walkSpeedOld = nil
+end
+
+local function refresh()
+    if on then
+        toggle.Text = "●  ออโต้จับ: เปิด"
+        toggleGrad.Color = ColorSequence.new(Color3.fromRGB(34, 197, 94), Color3.fromRGB(16, 150, 120))
+        dot.BackgroundColor3 = minigameOpen() and C_B or Color3.fromRGB(34, 197, 94)
+    else
+        toggle.Text = "○  ออโต้จับ: ปิด"
+        toggleGrad.Color = ColorSequence.new(Color3.fromRGB(190, 60, 80), Color3.fromRGB(130, 40, 70))
+        dot.BackgroundColor3 = Color3.fromRGB(120, 120, 140)
+    end
+    status.Text = stateText
+    counts.Text = string.format("กดพร็อมต์ %d • กด Space %d • ผลลัพธ์ %d", tried, presses, caught)
+end
+toggle.Activated:Connect(function() on = not on; if not on then release() end; refresh() end)
+
+do
+    local drag, ds, sp
+    title.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            drag, ds, sp = true, i.Position, main.Position
+            i.Changed:Connect(function() if i.UserInputState == Enum.UserInputState.End then drag = false end end)
+        end
+    end)
+    conns[#conns + 1] = UIS.InputChanged:Connect(function(i)
+        if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - ds
+            main.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+        end
+    end)
+end
+
+task.spawn(function() while alive and gui.Parent do refresh(); task.wait(0.3) end end)
+
+local function off()
+    alive, on = false, false
+    release()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    conns = {}
+    pcall(function() gui:Destroy() end)
+end
+env.BugFarmOff = off
+closeB.Activated:Connect(off)
+refresh()
