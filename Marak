@@ -13,7 +13,7 @@ local env = (getgenv and getgenv()) or _G
 if env.BugFarmOff then pcall(env.BugFarmOff) end
 
 -- ---------- ตั้งค่า ----------
-local SPEED = 60            -- ความเร็ววิ่ง
+local SPEED = nil           -- nil = ความเร็ววิ่งปกติของเกม (ใส่ตัวเลขถ้าอยากเร่ง)
 local SLOW_RANGE = 24      -- เข้าใกล้แมลงเกินกี่ studs ให้เดินช้า (ระยะตื่นตัวสูงสุดของแมลงคือ 22)
 local SLOW_SPEED = 8       -- ความเร็วเดินตอนค่อยๆ เข้าใกล้ (ยิ่งต่ำยิ่งแอบเนียน แต่ช้า)
 local PROMPT_DIST = 9       -- ระยะพร็อมต์จับ (ตาม BugConfig.PromptDistance)
@@ -261,7 +261,7 @@ local function buyNet()
     local t0 = os.clock()
     while alive and on and hrp and hum and (hrp.Position - SHOP_POS).Magnitude > 10 and os.clock() - t0 < 25 do
         stateText = "ไปซื้อตาข่ายที่ร้าน"
-        hum.WalkSpeed = SPEED
+        if SPEED then hum.WalkSpeed = SPEED end
         hum:MoveTo(SHOP_POS)
         task.wait(0.2)
         hrp, hum = myRoot()
@@ -309,7 +309,7 @@ task.spawn(function()
             local hrp, hum = myRoot()
             if hrp and hum and hum.Health > 0 then
                 walkSpeedOld = walkSpeedOld or hum.WalkSpeed
-                local curSpeed = SPEED
+                local curSpeed = SPEED or walkSpeedOld
                 if minigameOpen() then
                     stateText = "กำลังตวัดตาข่าย"
                     stuckLevel, stuckPos = 0, nil
